@@ -6,9 +6,18 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+#[cfg(feature="embedded-graphics-core")]
+use embedded_graphics_core::{ pixelcolor::PixelColor,
+                              draw_target::DrawTarget,
+                              geometry::OriginDimensions,
+                              image::ImageDrawable,
+                              prelude::{Dimensions, Size},
+                              primitives::Rectangle};
+
 use alloc::vec::Vec;
 use core::convert::{TryFrom, TryInto};
 use crc32fast::Hasher;
+use embedded_graphics_core::pixelcolor::Rgb888;
 use miniz_oxide::inflate::TINFLStatus;
 use num_enum::TryFromPrimitive;
 
@@ -682,10 +691,10 @@ fn defilter(
     }
 }
 
-fn process_scanlines(
+fn process_scanlines<F: FnMut(usize,u8,u8,u8,u8)>(
     header: &PngHeader,
     scanline_data: &mut [u8],
-    output_rgba: &mut [u8],
+    mut save: F,
     ancillary_chunks: &AncillaryChunks,
     pixel_type: PixelType,
 ) -> Result<(), DecodeError> {
@@ -730,14 +739,11 @@ fn process_scanlines(
                     let (output_x, output_y) = (idx, y);
 
                     let output_idx =
-                        (output_y as u64 * header.width as u64 * 4) + (output_x as u64 * 4);
+                        (output_y as u64 * header.width as u64) + output_x as u64;
                     let output_idx: usize =
                         output_idx.try_into().map_err(|_| DecodeError::IntegerOverflow)?;
 
-                    output_rgba[output_idx] = r;
-                    output_rgba[output_idx + 1] = g;
-                    output_rgba[output_idx + 2] = b;
-                    output_rgba[output_idx + 3] = a;
+                    save(output_idx, r,g,b,a);
                 }
 
                 last_scanline.copy_from_slice(current_scanline);
@@ -856,14 +862,11 @@ fn process_scanlines(
                         };
 
                         let output_idx =
-                            (output_y as u64 * header.width as u64 * 4) + (output_x as u64 * 4);
+                            (output_y as u64 * header.width as u64) + output_x as u64;
                         let output_idx: usize =
                             output_idx.try_into().map_err(|_| DecodeError::IntegerOverflow)?;
 
-                        output_rgba[output_idx] = r;
-                        output_rgba[output_idx + 1] = g;
-                        output_rgba[output_idx + 2] = b;
-                        output_rgba[output_idx + 3] = a;
+                        save(output_idx,r,g,b,a);
                     }
 
                     last_scanline.copy_from_slice(current_scanline);
@@ -896,7 +899,7 @@ fn paeth_predictor(a: i16, b: i16, c: i16) -> u8 {
     }
 }
 
-pub fn decode(bytes: &[u8]) -> Result<(PngHeader, Vec<u8>), DecodeError> {
+fn pre_decode(bytes: &[u8]) -> Result<(PngHeader, Vec<u8>, AncillaryChunks<'_>, PixelType), DecodeError> {
     if bytes.len() < PNG_MAGIC_BYTES.len() {
         return Err(DecodeError::MissingBytes);
     }
@@ -935,8 +938,14 @@ pub fn decode(bytes: &[u8]) -> Result<(PngHeader, Vec<u8>), DecodeError> {
         bytes = &bytes[chunk.byte_size()..];
     }
 
-    let mut scanline_data = miniz_oxide::inflate::decompress_to_vec_zlib(&compressed_data)
+    let scanline_data = miniz_oxide::inflate::decompress_to_vec_zlib(&compressed_data)
         .map_err(DecodeError::Decompress)?;
+
+    Ok((header, scanline_data, ancillary_chunks, pixel_type))
+}
+
+pub fn decode(bytes: &[u8]) -> Result<(PngHeader, Vec<u8>), DecodeError> {
+    let (header, mut scanline_data, ancillary_chunks, pixel_type) = pre_decode(bytes)?;
 
     // For now, output data is always RGBA, 1 byte per channel.
     let mut output_rgba = vec![0u8; header.width as usize * header.height as usize * 4];
@@ -944,13 +953,67 @@ pub fn decode(bytes: &[u8]) -> Result<(PngHeader, Vec<u8>), DecodeError> {
     process_scanlines(
         &header,
         &mut scanline_data,
-        &mut output_rgba,
+        |i,r,g,b,a| {
+                          output_rgba[i*4] = r;
+                          output_rgba[i*4 + 1] = g;
+                          output_rgba[i*4 + 2] = b;
+                          output_rgba[i*4 + 3] = a;
+        },
         &ancillary_chunks,
         pixel_type,
     )?;
 
     Ok((header, output_rgba))
 }
+
+#[cfg(feature="embedded-graphics-core")]
+pub struct Png<C> {
+    pub header: PngHeader,
+    pub data: Vec<C>,
+}
+
+#[cfg(feature="embedded-graphics-core")]
+impl<C: PixelColor + Default + From<Rgb888>> Png<C> {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let (header, mut scanline_data, ancillary_chunks, pixel_type) = pre_decode(bytes)?;
+
+        // For now, output data is always RGBA, 1 byte per channel.
+        let mut data = vec![C::default(); header.width as usize * header.height as usize];
+
+        process_scanlines(
+            &header,
+            &mut scanline_data,
+            |i,r,g,b,_a| data[i] = C::from(Rgb888::new(r, g, b)),
+            &ancillary_chunks,
+            pixel_type,
+        )?;
+
+        Ok(Png {header, data })
+
+    }
+}
+
+#[cfg(feature="embedded-graphics-core")]
+impl<C: PixelColor> OriginDimensions for Png<C> {
+    fn size(&self) -> Size {
+        Size::new(self.header.width, self.header.height)
+    }
+}
+
+#[cfg(feature="embedded-graphics-core")]
+impl<C: PixelColor> ImageDrawable for Png<C> {
+    type Color = C;
+
+    fn draw<D>(&self, target: &mut D) -> Result<(), D::Error> where D: DrawTarget<Color=Self::Color> {
+        let area = self.bounding_box();
+        target.fill_contiguous(&area, self.data.iter().cloned())
+    }
+
+    fn draw_sub_image<D>(&self, target: &mut D, area: &Rectangle) -> Result<(), D::Error> where D: DrawTarget<Color=Self::Color> {
+        todo!()
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
