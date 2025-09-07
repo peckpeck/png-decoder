@@ -7,17 +7,17 @@ extern crate alloc;
 extern crate std;
 
 #[cfg(feature="embedded-graphics-core")]
-use embedded_graphics_core::{ pixelcolor::PixelColor,
-                              draw_target::DrawTarget,
-                              geometry::OriginDimensions,
-                              image::ImageDrawable,
-                              prelude::{Dimensions, Size},
-                              primitives::Rectangle};
+use embedded_core::{ pixelcolor::PixelColor,
+                     pixelcolor::Rgb888,
+                     draw_target::DrawTarget,
+                     geometry::OriginDimensions,
+                     image::ImageDrawable,
+                     prelude::{Dimensions, Size},
+                     primitives::Rectangle};
 
 use alloc::vec::Vec;
 use core::convert::{TryFrom, TryInto};
 use crc32fast::Hasher;
-use embedded_graphics_core::pixelcolor::Rgb888;
 use miniz_oxide::inflate::TINFLStatus;
 use num_enum::TryFromPrimitive;
 
